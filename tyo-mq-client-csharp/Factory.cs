@@ -30,15 +30,13 @@ public class Factory {
     private static SocketIOOptions options = new SocketIOOptions()
     {
             EIO = 4,
-            Transport = SocketIOClient.Transport.TransportProtocol.WebSocket
-            
-            // for SOcketIO >=3.1.x
-            // EIO = SocketIO.CoreEngineIO.V3,
-            // Transport = SocketIOClient.Transport.TransportProtocol.WebSocket,
-            // Reconnection = true,
-            // ReconnectionAttempts = int.MaxValue,
-            // ReconnectionDelay = 1000,
-            // ReconnectionDelayMax = 5000
+            Transport = SocketIOClient.Transport.TransportProtocol.WebSocket,
+            // 0.2.4: said out loud -- the library owns the reconnect (with backoff, for ever); the client never starts
+            // a second connection attempt of its own (docs/RECONNECT-INCIDENT-2026-12-08.md)
+            Reconnection = true,
+            ReconnectionAttempts = int.MaxValue,
+            ReconnectionDelay = 1000,
+            ReconnectionDelayMax = 5000
         }
     ;
 

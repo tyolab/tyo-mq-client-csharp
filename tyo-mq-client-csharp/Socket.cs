@@ -69,11 +69,27 @@ public class Socket {
 
     public Delegate? listener { get; set; }
 
-    public bool connected { get; set; }
+    // 0.2.4: `connected` is the REAL state -- registered with the broker AND the transport is up. Before, it stayed true
+    // with no TCP socket at all (incident 2026-12-08, docs/RECONNECT-INCIDENT-2026-12-08.md); callers poll it as a health check.
+    private volatile bool registered = false;
+    public bool connected {
+        get { var s = socket; return registered && s != null && s.Connected; }
+        set { registered = value; }
+    }
 
     public bool is_socket_connected() {
-        return connected && socket.Connected; 
+        return connected;
     }
+
+    // Frames dropped because the socket was down (send_message never queues and never starts a connection: a quote
+    // that is seconds old is worth nothing, and the identification / SUBSCRIBE frames are re-sent on every connect)
+    private long dropped_total = 0;
+    private long dropped_outage = 0;
+    public long dropped { get { return Interlocked.Read(ref dropped_total); } }
+
+    // One connection attempt at a time: 0 = idle, 1 = a ConnectAsync() of ours is in flight
+    private int connecting = 0;
+    private readonly object socket_lock = new object();
 
     public bool debug { get; set; }
 
@@ -172,8 +188,13 @@ public class Socket {
         }
 
         this.connected = true;
+        long lost = Interlocked.Exchange(ref dropped_outage, 0);
+        if (lost > 0)
+            Logger.log($"Socket ({this.uuid}) is back: {lost} frame(s) were dropped while disconnected");
+        socket.Off("ERROR");
         socket.On("ERROR", response => {
-            __on_error__(_handle_response(response));
+            var err = _handle_response(response);
+            if (err != null) __on_error__(err);
         });
 
         this.send_identification_info();
@@ -198,7 +219,7 @@ public class Socket {
 
     public void on_disconnect(object message) {
         this.connected = false;
-        inboundChunks.Clear();
+        lock (inboundChunks) inboundChunks.Clear();
         Logger.log("Socket (" + this.uuid + ") is disconnected", message);
 
         // The SocketIO client will automatically attempt reconnection
@@ -256,15 +277,26 @@ public class Socket {
             Logger.log($"[DEBUG] Attempting to connect to: {connectStr}");
         }
 
+        bool created = false;
+        lock (socket_lock) {
         if (null == socket) {
+            created = true;
             socket = new SocketIO(connectStr, Factory.Options);
 
-            socket.On("disconnect", message => {
-                this.on_disconnect(message);
-            });
-            socket.On("reconnect", message => {
-                this.on_reconnect(message);
-            });
+            // The transport's own lifecycle events ("disconnect" / "reconnect" registered with On() are SERVER event
+            // names and never fired: `connected` stayed true for hours with the socket gone). The library reconnects
+            // by itself (Factory.Options.Reconnection, with backoff); OnConnected fires again on every reconnect and
+            // on_connect() re-sends the identification and the subscriptions.
+            socket.OnDisconnected += (sender, reason) => {
+                this.on_disconnect(reason);
+            };
+            socket.OnReconnectAttempt += (sender, attempt) => {
+                if (this.debug || attempt == 1 || attempt % 30 == 0)
+                    Logger.log($"Socket ({this.uuid}) reconnecting, attempt {attempt}");
+            };
+            socket.OnReconnectFailed += (sender, e) => {
+                Logger.error($"Socket ({this.uuid}) gave up reconnecting");
+            };
 
             // Reassemble large messages split by the server into CONSUME_CHUNK frames
             socket.On("CONSUME_CHUNK", response => {
@@ -320,12 +352,18 @@ public class Socket {
                 }
             });
 
-            socket.OnConnected += async (sender, e) =>
+            socket.OnConnected += (sender, e) =>
             {
-                on_connect(null);
-                if (null != callback)
-                    callback.DynamicInvoke();
+                try {
+                    on_connect(null);
+                    if (null != callback)
+                        callback.DynamicInvoke();
+                }
+                catch (Exception ex) {
+                    Logger.error("on_connect failed", ex);
+                }
             };
+        }
         }
 
         if (socket.Connected) {
@@ -335,7 +373,23 @@ public class Socket {
             return;
         }
 
-        await socket.ConnectAsync();
+        // Only the call that CREATED the SocketIO starts a connection. After that the library's own reconnect loop
+        // owns the transport: a second ConnectAsync() on the same instance tears down the connection that loop has
+        // just made (2026-12-08: 74 of them in a 1.2 s broker restart; joined, then disconnected 3 ms later, for good).
+        if (!created) {
+            if (this.debug) {
+                Logger.log("[DEBUG] connect(): a connection attempt is already owned by the socket, nothing to do");
+            }
+            return;
+        }
+        if (Interlocked.CompareExchange(ref connecting, 1, 0) != 0)
+            return;
+        try {
+            await socket.ConnectAsync();
+        }
+        finally {
+            Interlocked.Exchange(ref connecting, 0);
+        }
 
         if (this.debug) {
             Logger.log("[DEBUG] ConnectAsync() completed");
@@ -360,39 +414,42 @@ public class Socket {
             socket.DisconnectAsync();
     }
 
+    // Any JSON object -> string map: a string value as it is, anything else (the `events` ARRAY of the broker's
+    // SUBSCRIBE-TO-<id> notice, numbers, nested objects) as its raw JSON text. Null for what is not an object.
+    private static Dictionary<string, string>? to_string_map(JsonElement el) {
+        if (el.ValueKind == JsonValueKind.String) {
+            string? inner = el.GetString();
+            if (string.IsNullOrWhiteSpace(inner)) return null;
+            try { using var doc = JsonDocument.Parse(inner); return to_string_map(doc.RootElement.Clone()); }
+            catch (JsonException) { return null; }
+        }
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        var result = new Dictionary<string, string>();
+        foreach (var p in el.EnumerateObject())
+            result[p.Name] = p.Value.ValueKind == JsonValueKind.String ? (p.Value.GetString() ?? "")
+                           : p.Value.ValueKind == JsonValueKind.Null ? "" : p.Value.GetRawText();
+        return result;
+    }
+
     private Dictionary<string, string>? _handle_response(SocketIOResponse response) {
         if (this.debug) {
             Logger.log("[DEBUG] Raw response received:", response);
         }
 
-        // Get the first data in the response
-        object? message = null;
-        Dictionary<string, string>? result = null;
         try {
-            message = response.GetValue<string>();
-            result = JsonSerializer.Deserialize<Dictionary<string, string>>((string)message);
+            var result = to_string_map(response.GetValue<JsonElement>());
             if (this.debug) {
-                Logger.log("[DEBUG] Parsed message (string):", result);
+                Logger.log("[DEBUG] Parsed message:", result);
             }
             return result;
         }
         catch (Exception ex) {
-            // OK, it is not a string, could be an JSON object then
-            try {
-                message = response.GetValue<object>();
-                if (null != message) {
-                    result = JsonSerializer.Deserialize<Dictionary<string, string>>(message.ToString());
-                    if (this.debug) {
-                        Logger.log("[DEBUG] Parsed message (object):", result);
-                    }
-                    return result;
-                }
-            }
-            catch (Exception ex_obj) {
-                Logger.error("Failed to get the message", ex_obj);
+            // an event without a payload, or one that is not JSON: nothing to hand over, and nothing worth an error
+            if (this.debug) {
+                Logger.log("[DEBUG] Response without a JSON object:", ex.Message);
             }
         }
-        return null; // new Dictionary<string, string>();
+        return null;
     }
 
     public void on(string eventName, Delegate callback) {
@@ -420,7 +477,12 @@ public class Socket {
                     Logger.log($"[DEBUG] Event received: {eventName}");
                 }
                 var msgDict = _handle_response(response);
-                callback.DynamicInvoke(new object[] { msgDict} );
+                try {
+                    callback.DynamicInvoke(new object?[] { msgDict });
+                }
+                catch (Exception ex) {
+                    Logger.error($"handler of '{eventName}' failed", ex.InnerException ?? ex);
+                }
             });
     }
 
@@ -467,43 +529,53 @@ public class Socket {
     }
 
     /**
-     * Send message (in JSON) to the server
+     * Send message (in JSON) to the server.
+     *
+     * Returns false when the frame was NOT sent: the socket is down. It is then DROPPED -- never queued, and no
+     * connection attempt is started from here (0.2.4; the library reconnects by itself and on_connect() re-sends the
+     * identification and the subscriptions). `dropped` counts them.
      */
-    public void send_message(string eventName, string msg, Delegate? callback = null) {
-        if (socket == null)
+    public bool send_message(string eventName, string msg, Delegate? callback = null) {
+        var s = socket;
+        if (s == null)
             throw new Exception("Socket isn't ininitalized yet");
 
         if (this.debug) {
             Logger.log($"[DEBUG] Sending message - Event: {eventName}, Message: {msg}");
         }
 
-        ResponseHandler on_response = (response) => {
-            Dictionary<string, string> msgDict = _handle_response(response);
-            Logger.log("response", msgDict);
-            if (callback != null) {
-                callback.DynamicInvoke(new object[] { msgDict });
-            }
-        };
-
-        if (!socket.Connected) {
-            if (this.debug) {
-                Logger.log($"[DEBUG] Socket not connected, queueing message for event: {eventName}");
-            }
-
-            OnConnectHandler futureFunc = () => socket.EmitAsync(eventName, on_response, msg);
-
-            if (this.autoreconnect)
-                this.connect(futureFunc, -1);
-            else
+        if (!s.Connected) {
+            if (!this.autoreconnect)
                 throw new Exception("Socket is created but not connected");
+            Interlocked.Increment(ref dropped_total);
+            if (Interlocked.Increment(ref dropped_outage) == 1)
+                Logger.log($"Socket ({this.uuid}) is not connected: dropping '{eventName}' frames until it is back");
+            return false;
         }
-        else {
-            // socket.EmitAsync("PING", (response) => {
-            //     Console.WriteLine(response);
-            // }, "PING");
-            socket.EmitAsync(eventName, (response) => {
-                on_response.DynamicInvoke();
+
+        try {
+            Task t = s.EmitAsync(eventName, (response) => {
+                if (callback == null && !this.debug) return;
+                var msgDict = _handle_response(response);
+                if (this.debug) Logger.log("response", msgDict);
+                if (callback != null) {
+                    try { callback.DynamicInvoke(new object?[] { msgDict }); }
+                    catch (Exception ex) { Logger.error($"response handler of '{eventName}' failed", ex.InnerException ?? ex); }
+                }
             }, msg);
+            // the send itself is asynchronous: a frame that fails on the wire (the socket went while it was in flight) is a drop too
+            t.ContinueWith(f => {
+                Interlocked.Increment(ref dropped_total);
+                if (Interlocked.Increment(ref dropped_outage) == 1)
+                    Logger.log($"Socket ({this.uuid}) send failed ({f.Exception?.GetBaseException().Message}): dropping frames until it is back");
+            }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            return true;
+        }
+        catch (Exception ex) {
+            Interlocked.Increment(ref dropped_total);
+            if (Interlocked.Increment(ref dropped_outage) == 1)
+                Logger.log($"Socket ({this.uuid}) send failed ({ex.Message}): dropping frames until it is back");
+            return false;
         }
     }
 }
