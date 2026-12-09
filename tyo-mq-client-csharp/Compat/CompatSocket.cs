@@ -27,25 +27,43 @@ public abstract class CompatSocket
             host ?? "localhost",
             port > 0 ? port : TyoMq.Client.DefaultPort,
             protocol ?? "http");
+        // the identity is the client's own: sent on the first connection and re-sent on every reconnect, before
+        // the subscriptions and before the connect listeners below
+        client.Identify(type, IdentityPayload());
         client.Connected += OnConnected;
     }
 
     /// <summary>v2 core, for callers ready to move past the v1 surface.</summary>
     public TyoMq.Client Client => client;
 
-    /// <summary>Connects and registers this identity (v1 name kept).</summary>
+    /// <summary>
+    /// Connects and registers this identity (v1 name kept). Safe to call again at any time (the datacollector's
+    /// health check does while `connected` is false): a connection attempt already running is awaited, not doubled.
+    /// When the broker is not there within the wait the call returns without the callback and the client keeps
+    /// trying in the background; "connect" listeners fire when it gets through.
+    /// </summary>
     public async Task register(Delegate? callback = null, int waittime = -1)
     {
         if (!client.IsConnected)
         {
             using var cts = waittime > 0 ? new CancellationTokenSource(waittime) : new CancellationTokenSource(10000);
-            await client.ConnectAsync(cts.Token);
+            try
+            {
+                await client.ConnectAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                Logger.error($"{type} {name}: no connection to the broker yet, still trying in the background");
+                return;
+            }
         }
         callback?.DynamicInvoke();
     }
 
+    private JsonObject IdentityPayload() => new JsonObject { ["name"] = name, ["id"] = uuid };
+
     public void send_identification_info() =>
-        client.Emit(type, new JsonObject { ["name"] = name, ["id"] = uuid });
+        client.Emit(type, IdentityPayload());
 
     /// <summary>v1 event listener. "connect" fires on every (re)connection;
     /// other names are raw server events.</summary>
@@ -73,7 +91,6 @@ public abstract class CompatSocket
 
     private void OnConnected()
     {
-        send_identification_info();
         Delegate[] listeners;
         lock (gate)
             listeners = connectListeners.ToArray();

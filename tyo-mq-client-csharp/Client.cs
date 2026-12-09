@@ -23,6 +23,13 @@ public sealed class Client : IDisposable
     private readonly SocketIoConnection conn;
     private readonly Chunking chunking;
 
+    // What this client has told the broker about itself, replayed in this order on every reconnect (the broker
+    // forgets a socket's registration and non-durable subscriptions when the socket goes): token, identities, subscriptions
+    private readonly object sessionLock = new();
+    private string? authToken;
+    private readonly List<(string Type, JsonObject Payload)> identities = new();
+    private readonly List<JsonObject> subscriptions = new();
+
     public event Action? Connected
     {
         add => conn.Connected += value;
@@ -37,10 +44,69 @@ public sealed class Client : IDisposable
 
     public bool IsConnected => conn.IsConnected;
 
+    /// <summary>Reconnect and re-register by itself after the broker goes away (default true).</summary>
+    public bool AutoReconnect
+    {
+        get => conn.AutoReconnect;
+        set => conn.AutoReconnect = value;
+    }
+
+    /// <summary>Messages dropped because the connection was down: Produce / Emit never queue and never connect.</summary>
+    public long Dropped => conn.Dropped;
+
     public Client(string url)
     {
         conn = new SocketIoConnection(url);
         chunking = new Chunking(conn);
+        conn.Connected += ReplaySession;      // first in line: the owner's own Connected handlers find it registered
+    }
+
+    /// <summary>
+    /// On every connection after the first: AUTHENTICATION (when a token was given), the PRODUCER / CONSUMER
+    /// registrations and every SUBSCRIBE, as they were sent. On the first one only what was declared before
+    /// the connection opened (a Subscribe / Identify made while disconnected).
+    /// </summary>
+    private void ReplaySession()
+    {
+        string? token;
+        (string Type, JsonObject Payload)[] ids;
+        JsonObject[] subs;
+        lock (sessionLock)
+        {
+            token = authToken;
+            ids = identities.ToArray();
+            subs = subscriptions.ToArray();
+        }
+        if (token != null)
+            conn.Emit("AUTHENTICATION", new JsonObject { ["token"] = token });
+        foreach (var (type, payload) in ids)
+            conn.Emit(type, payload);
+        foreach (var payload in subs)
+            conn.Emit("SUBSCRIBE", payload);
+    }
+
+    /// <summary>
+    /// Declares an identity frame (PRODUCER / CONSUMER) that is sent now when connected and again on every
+    /// reconnect. One per type: a later call replaces the earlier payload.
+    /// </summary>
+    public void Identify(string type, JsonObject payload)
+    {
+        lock (sessionLock)
+        {
+            identities.RemoveAll(i => i.Type == type);
+            identities.Add((type, (JsonObject)payload.DeepClone()));
+        }
+        if (conn.IsConnected)         // while disconnected the replay sends it
+            conn.Emit(type, payload);
+    }
+
+    /// <summary>A raw SUBSCRIBE that is sent now when connected and again on every reconnect.</summary>
+    public void SubscribeRaw(JsonObject payload)
+    {
+        lock (sessionLock)
+            subscriptions.Add((JsonObject)payload.DeepClone());
+        if (conn.IsConnected)
+            conn.Emit("SUBSCRIBE", payload);
     }
 
     public Client(string host, int port = DefaultPort, string protocol = "http")
@@ -67,6 +133,8 @@ public sealed class Client : IDisposable
         var outcome = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         conn.On("AUTH_OK", _ => outcome.TrySetResult(null));
         conn.On("AUTH_FAIL", p => outcome.TrySetResult(p?.ToJsonString() ?? "authentication failed"));
+        lock (sessionLock)
+            authToken = token;
         await conn.EmitAsync("AUTHENTICATION", new JsonObject { ["token"] = token }, ct).ConfigureAwait(false);
 
         var done = await Task.WhenAny(outcome.Task, Task.Delay(HandshakeTimeout, ct)).ConfigureAwait(false);
@@ -77,24 +145,32 @@ public sealed class Client : IDisposable
     }
 
     /// <summary>Announces this connection as a producer named <paramref name="name"/>.</summary>
-    public Task RegisterProducerAsync(string name, CancellationToken ct = default) =>
-        conn.EmitAsync("PRODUCER", new JsonObject { ["name"] = name }, ct);
+    public Task RegisterProducerAsync(string name, CancellationToken ct = default)
+    {
+        Identify("PRODUCER", new JsonObject { ["name"] = name });
+        return Task.CompletedTask;
+    }
 
     /// <summary>
     /// Announces this connection as a consumer. The name doubles as the
     /// durable consumer identity: reconnect with the same name to replay
     /// queued messages of a durable subscription.
     /// </summary>
-    public Task RegisterConsumerAsync(string name, CancellationToken ct = default) =>
-        conn.EmitAsync("CONSUMER", new JsonObject
+    public Task RegisterConsumerAsync(string name, CancellationToken ct = default)
+    {
+        Identify("CONSUMER", new JsonObject
         {
             ["name"] = name,
             ["id"] = name,
             ["consumer_id"] = name,
-        }, ct);
+        });
+        return Task.CompletedTask;
+    }
 
     /// <summary>Publishes one fire-and-forget message; payloads larger than
-    /// the chunk threshold are split into PRODUCE_CHUNK frames.</summary>
+    /// the chunk threshold are split into PRODUCE_CHUNK frames. While the
+    /// connection is down the message is DROPPED (counted in <see cref="Dropped"/>):
+    /// nothing is queued and no connection attempt is started from here.</summary>
     public void Produce(string producer, string @event, JsonNode? payload) =>
         chunking.Produce(producer, @event, payload);
 
@@ -118,7 +194,7 @@ public sealed class Client : IDisposable
         conn.On(consumeEvent, obj => Deliver(obj, handler, autoAck));
         chunking.OnAssembled(consumeEvent, obj => Deliver(obj, handler, autoAck));
 
-        conn.Emit("SUBSCRIBE", payload);
+        SubscribeRaw(payload);
     }
 
     /// <summary>Raw wire escape hatch, like the other clients' emit.</summary>

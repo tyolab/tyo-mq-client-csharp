@@ -118,7 +118,7 @@ Evidence trail: bigdata `journalctl -u tyo-mq` 2026-12-08 16:46–22:05; ts2 `lo
 (fx indicator updates stop at 16:48, none until the 22:04 gateway restart); lab runs in the tyo-mq
 lane's session of 2026-12-08 22:38–22:52 AEST.
 
-## Status 2026-12-09 (0.2.x line fixed, 2.0.0 line open)
+## Status 2026-12-09 (both lines fixed: 0.2.4 and 2.0.1)
 
 Corrections to the above, found while fixing:
 
@@ -140,6 +140,18 @@ Lab results (this directory's runner, plus `run-sub.sh` for the subscriber side,
 | deployed (0.2.2 stamp) | 1.12.11 | dead / dead (join, disconnect 7 ms later, no socket) | recovers / recovers (it is idle) |
 | 0.2.4 | 1.12.11 | ~48 per s / ~48 per s, one ESTAB socket | ~10 per s / ~10 per s |
 | 0.2.4 | 1.4.0 | ~48 per s / ~48 per s, one ESTAB socket | not run |
+| 2.0.1 (source) | 1.12.11 | ~48 per s / ~48 per s, one ESTAB socket | ~10 per s / ~10 per s |
+| 2.0.1 (source) | 1.4.0 | ~48 per s / ~48 per s, one ESTAB socket | not run |
 
 To run a 0.2.x build through the lab: build the library in its worktree, copy its DLL with the two dependency DLLs into a
 directory, then `dotnet build -c Release -p:Deployed=true -p:DeployedDir=<dir> -o pub/bin/Release-fixed pub/pub.csproj`.
+
+The 2.x fix: branch `fix/2.x-reconnect`. `SocketIoConnection` reconnects by itself on a fresh websocket (1 s doubling to
+5 s, for ever; `AutoReconnect = false` turns it off), with ONE connect loop that `ConnectAsync()` callers await; a link
+silent for longer than the server's ping interval + timeout is treated as dead; an emit while disconnected is dropped
+and counted (`Dropped`, `TryEmit` says so), never queued. `Client` replays its session on every connection: the token,
+the PRODUCER / CONSUMER identities (`Identify`), then every SUBSCRIBE (`SubscribeRaw`). The compat `register()` no longer
+throws when the broker is away at start: it returns and the client keeps trying. Version 2.0.1.
+
+To run the subscriber scenario against a source build: `dotnet build -c Release -p:DeployedDir=<library bin dir> -o
+sub/bin/source sub/sub.csproj`, then `./run-sub.sh sub-source <broker dir> sub/bin/source/sub.dll`.

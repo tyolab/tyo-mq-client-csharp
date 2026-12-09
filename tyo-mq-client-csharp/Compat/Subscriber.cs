@@ -45,7 +45,7 @@ public class Subscriber : CompatSocket
             var message = obj is JsonObject o ? o["message"] : obj;
             InvokeCompat(onConsumeCallback, message);
         });
-        client.Emit("SUBSCRIBE", new JsonObject
+        client.SubscribeRaw(new JsonObject
         {
             ["event"] = Constants.EVENT_ALL,
             ["producer"] = who,
