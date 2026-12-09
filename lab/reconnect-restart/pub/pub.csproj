@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Lab publisher. Default: builds against the library SOURCE in this repo.
+       `dotnet build -p:Deployed=true` builds against the exact DLLs shipped in the
+       datacollector gateways (lab/reconnect-restart/deployed-0.2.2/) to reproduce the bug. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deployed Condition="'$(Deployed)' == ''">false</Deployed>
+    <!-- -p:DeployedDir=<dir> : another set of prebuilt DLLs (e.g. a 0.2.x fix built from its worktree) -->
+    <DeployedDir Condition="'$(DeployedDir)' == ''">../deployed-0.2.2</DeployedDir>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Deployed)' != 'true'">
+    <ProjectReference Include="../../../tyo-mq-client-csharp/tyo-mq-client-csharp.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Deployed)' == 'true'">
+    <Reference Include="tyo-mq-client-csharp"><HintPath>$(DeployedDir)/tyo-mq-client-csharp.dll</HintPath></Reference>
+    <Reference Include="SocketIOClient"><HintPath>$(DeployedDir)/SocketIOClient.dll</HintPath></Reference>
+    <Reference Include="System.Reactive"><HintPath>$(DeployedDir)/System.Reactive.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

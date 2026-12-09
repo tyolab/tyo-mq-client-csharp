@@ -1,0 +1,7 @@
+run-*/
+pub/bin/
+pub/obj/
+*.out
+fixed-*/
+sub/bin/
+sub/obj/

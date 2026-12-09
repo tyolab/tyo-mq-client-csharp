@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Lab subscriber (the datacollector's command channel): build with -p:DeployedDir=<dir of prebuilt 0.2.x DLLs> -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DeployedDir Condition="'$(DeployedDir)' == ''">../deployed-0.2.2</DeployedDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="tyo-mq-client-csharp"><HintPath>$(DeployedDir)/tyo-mq-client-csharp.dll</HintPath></Reference>
+    <Reference Include="SocketIOClient"><HintPath>$(DeployedDir)/SocketIOClient.dll</HintPath></Reference>
+    <Reference Include="System.Reactive"><HintPath>$(DeployedDir)/System.Reactive.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>
